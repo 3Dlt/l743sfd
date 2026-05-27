@@ -1,0 +1,150 @@
+name: Build LUXH743 ArduCopter Firmware (smallfastdrone)
+
+on:
+  # Run manually from the Actions tab
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build from fossuav/smallfastdrone'
+        required: false
+        default: 'main'
+  # Also run on every push to this repo
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-firmware:
+    name: Build ArduCopter for LUXH743 (NDAA, with bootloader)
+    runs-on: ubuntu-22.04
+
+    steps:
+      # ── 1. Check out THIS repo (which contains this workflow) ──────────────
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      # ── 2. Install system dependencies ────────────────────────────────────
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            git python3 python3-pip python3-dev \
+            gcc-arm-none-eabi \
+            binutils-arm-none-eabi \
+            libc6-dev \
+            make cmake ninja-build \
+            pkg-config \
+            libxml2-dev libxslt1-dev \
+            zlib1g-dev
+
+      # ── 3. Clone fossuav/smallfastdrone (ArduPilot fork) ──────────────────
+      - name: Clone fossuav/smallfastdrone
+        run: |
+          git clone --recurse-submodules --depth 1 \
+            --branch ${{ github.event.inputs.branch || 'main' }} \
+            https://github.com/fossuav/smallfastdrone.git \
+            ardupilot
+          echo "Cloned. Checking ArduCopter version..."
+          cat ardupilot/ArduCopter/version.h || \
+          cat ardupilot/arducopter/version.h 2>/dev/null || \
+          grep -r "FIRMWARE_VERSION" ardupilot/ArduCopter/ | head -5
+
+      # ── 4. Install Python requirements ────────────────────────────────────
+      - name: Install Python requirements
+        working-directory: ardupilot
+        run: |
+          pip3 install --upgrade pip
+          pip3 install -r requirements.txt 2>/dev/null || true
+          pip3 install empy==3.3.4 pexpect future lxml pyserial
+
+      # ── 5. Configure waf for LUXH743 board ────────────────────────────────
+      # Board name: LUXH743  (exact name from ArduPilot hwdef)
+      # --assert-cc-version skipped to accept whatever gcc is installed
+      - name: Configure waf for LUXH743
+        working-directory: ardupilot
+        run: |
+          python3 waf configure \
+            --board LUXH743 \
+            --out build/LUXH743
+
+      # ── 6. Build ArduCopter ────────────────────────────────────────────────
+      - name: Build ArduCopter
+        working-directory: ardupilot
+        run: |
+          python3 waf copter \
+            --board LUXH743
+
+      # ── 7. Locate the built binary and copy to output ─────────────────────
+      - name: Locate and copy firmware artifacts
+        run: |
+          mkdir -p firmware_out
+          echo "=== Searching for built firmware ==="
+          find ardupilot/build -name "*.hex" -o -name "arducopter" | sort
+          
+          # Copy all relevant output files
+          find ardupilot/build/LUXH743 -name "*.hex" -exec cp {} firmware_out/ \;
+          find ardupilot/build/LUXH743 -name "*.apj" -exec cp {} firmware_out/ \;
+          find ardupilot/build/LUXH743 -name "*.bin" -exec cp {} firmware_out/ \;
+          
+          echo "=== Firmware output files ==="
+          ls -lh firmware_out/
+
+      # ── 8. Bundle bootloader + firmware into a combined hex ───────────────
+      # This replicates what the original LUXH743-NDAA_arducopter_with_bl.hex
+      # naming implies — a combined image with bootloader prepended.
+      - name: Download and merge bootloader
+        run: |
+          # Fetch the official LUXH743 bootloader from ArduPilot firmware server
+          BOOTLOADER_URL="https://firmware.ardupilot.org/Tools/Bootloaders/LUXH743-bootloader.hex"
+          if curl -fsSL --output firmware_out/bootloader.hex "$BOOTLOADER_URL"; then
+            echo "Bootloader downloaded successfully"
+            pip3 install intelhex 2>/dev/null || pip install intelhex
+
+            python3 << 'PYEOF'
+          import sys, os
+          from intelhex import IntelHex
+
+          bl_path = "firmware_out/bootloader.hex"
+          fw_files = [f for f in os.listdir("firmware_out") 
+                      if f.endswith(".hex") and "bootloader" not in f and "with_bl" not in f]
+          
+          if not fw_files:
+              print("No firmware hex found to merge with bootloader.")
+              sys.exit(0)
+          
+          fw_path = os.path.join("firmware_out", fw_files[0])
+          out_path = "firmware_out/LUXH743-NDAA_arducopter_with_bl.hex"
+          
+          print(f"Merging: {bl_path} + {fw_path} -> {out_path}")
+          
+          bl = IntelHex()
+          bl.loadhex(bl_path)
+          
+          fw = IntelHex()
+          fw.loadhex(fw_path)
+          
+          merged = IntelHex()
+          merged.merge(bl, overlap='replace')
+          merged.merge(fw, overlap='replace')
+          merged.write_hex_file(out_path)
+          print("Merge complete.")
+          PYEOF
+          else
+            echo "Bootloader not found on firmware server — firmware-only hex still available."
+            # Rename the plain hex to a clear name
+            PLAIN_HEX=$(find firmware_out -name "*.hex" | head -1)
+            if [ -n "$PLAIN_HEX" ]; then
+              cp "$PLAIN_HEX" firmware_out/LUXH743-NDAA_arducopter_firmware_only.hex
+            fi
+          fi
+          
+          echo "=== Final firmware artifacts ==="
+          ls -lh firmware_out/
+
+      # ── 9. Upload as GitHub Actions artifact (downloadable from Actions tab)
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUXH743-arducopter-smallfastdrone
+          path: firmware_out/
+          retention-days: 90
+          if-no-files-found: error
